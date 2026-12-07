@@ -10,32 +10,39 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GO_VERSION: "1.27.4"
+  GOLANGCI_LINT_VERSION: "v2.15.0"
+  GOVULNCHECK_VERSION: "v1.10.0"
+  GOSEC_VERSION: "v2.30.0"
+  NILAWAY_VERSION: "v0.0.0-20261207123437-be94db5d41cc"
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       # golangci-lint v2 requires the action v9+; pinning a v2 release keeps
       # the Go-version check satisfied without depending on how "latest"
       # happens to resolve.
       - name: golangci-lint (root module)
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.13.2
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
           args: ./...
 
       - name: golangci-lint (tests module)
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.13.2
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
           working-directory: tests
           args: ./...
 
@@ -43,12 +50,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Download modules
@@ -79,12 +86,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Download modules
@@ -140,12 +147,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Download modules
@@ -154,21 +161,29 @@ jobs:
       - name: Integration tests
         run: cd tests && go test -v ./...
 
-  # Official Go team action. Reports known vulnerabilities from the Go
-  # vulnerability database (vuln.go.dev) that are actually reachable from
+  # Official Go team vulnerability checker. Reports known vulnerabilities
+  # from the Go vulnerability database (vuln.go.dev) that are actually reachable from
   # this module's call graph, not just present in go.sum.
   govulncheck:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
-      - name: govulncheck
-        uses: golang/govulncheck-action@v1
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
         with:
-          repo-checkout: false
-          go-version-file: go.mod
-          go-package: ./...
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+
+      - name: govulncheck (root module)
+        run: govulncheck ./...
+
+      - name: govulncheck (tests module)
+        run: cd tests && govulncheck ./...
 
   # securego/gosec's own action runs gosec inside a bare Docker container
   # which doesn't fit the multi-module workspace model. Installing the
@@ -180,16 +195,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Install gosec
-        run: go install github.com/securego/gosec/v2/cmd/gosec@latest
+        run: go install github.com/securego/gosec/v2/cmd/gosec@${{ env.GOSEC_VERSION }}
 
       - name: gosec (root module)
         run: gosec ./...
@@ -204,16 +219,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Install NilAway
-        run: go install go.uber.org/nilaway/cmd/nilaway@latest
+        run: go install go.uber.org/nilaway/cmd/nilaway@${{ env.NILAWAY_VERSION }}
 
       - name: NilAway
         run: nilaway -include-pkgs="github.com/ieshan/dbro" ./...
