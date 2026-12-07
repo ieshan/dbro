@@ -2,6 +2,7 @@ package dbro_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -25,6 +26,11 @@ func newPostgresManager(t *testing.T) *dbro.ConnectionManager {
 		return gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	})
 	m.SetDsn("default", dbro.DbPostgres, dsn)
+	// Tests share one database container; wipe it so version timestamps and
+	// checksums from earlier tests cannot leak into this one.
+	if err := m.DropAllTables("default"); err != nil {
+		t.Fatalf("reset postgres database: %v", err)
+	}
 	return m
 }
 
@@ -39,6 +45,9 @@ func newMySQLManager(t *testing.T) *dbro.ConnectionManager {
 		return gorm.Open(mysql.Open(dsn), &gorm.Config{})
 	})
 	m.SetDsn("default", dbro.DbMySQL, dsn)
+	if err := m.DropAllTables("default"); err != nil {
+		t.Fatalf("reset mysql database: %v", err)
+	}
 	return m
 }
 
@@ -313,4 +322,109 @@ func writeFileAndGetPath(t *testing.T, dir, name, content string) string {
 	path := filepath.Join(dir, name)
 	writeFile(t, path, content)
 	return path
+}
+
+func TestIntegration_Postgres_AtomicApplyAndRecord(t *testing.T) {
+	m := newPostgresManager(t)
+	ctx := context.Background()
+
+	// A transactional migration whose last statement fails must leave no
+	// schema objects AND no tracking row: the record insert is part of the
+	// same transaction.
+	f := writeTempSQL(t, "2026-05-19-22-10-atomic.sql", `-- migrate:up transaction:true
+CREATE TABLE atomic_t1 (id INT PRIMARY KEY);
+CREATE TABEL broken (id INT PRIMARY KEY);`)
+
+	err := m.MigrateUp(ctx, "default", f)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var migErr *dbro.MigrationError
+	if !errors.As(err, &migErr) {
+		t.Fatalf("expected *dbro.MigrationError, got %T: %v", err, err)
+	}
+	if migErr.Partial {
+		t.Fatal("transactional migration must not report partial state")
+	}
+
+	db, _ := m.GetConnection("default")
+	var name string
+	db.Raw("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename='atomic_t1'").Scan(&name)
+	if name != "" {
+		t.Fatal("atomic_t1 must be rolled back")
+	}
+	var count int
+	db.Raw("SELECT count(*) FROM dbro_migrations").Scan(&count)
+	if count != 0 {
+		t.Fatalf("expected 0 tracking rows, got %d", count)
+	}
+}
+
+func TestIntegration_Postgres_SafeDefault_OmittedDirective(t *testing.T) {
+	m := newPostgresManager(t)
+	m.SetDefaultTransactionForTransactionalDDL(true)
+	ctx := context.Background()
+
+	f := writeTempSQL(t, "2026-05-19-22-11-safedef.sql", `-- migrate:up
+CREATE TABLE sd_t1 (id INT PRIMARY KEY);
+CREATE TABEL broken (id INT PRIMARY KEY);`)
+
+	err := m.MigrateUp(ctx, "default", f)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	db, _ := m.GetConnection("default")
+	var name string
+	db.Raw("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename='sd_t1'").Scan(&name)
+	if name != "" {
+		t.Fatal("sd_t1 must be rolled back in safe-default mode")
+	}
+}
+
+func TestIntegration_MySQL_NonTxFailure_ReportsPartial(t *testing.T) {
+	m := newMySQLManager(t)
+	ctx := context.Background()
+
+	// MySQL can never be transactional for DDL; a mid-migration failure must
+	// be honestly reported as partial.
+	f := writeTempSQL(t, "2026-05-19-22-12-mysql-partial.sql", `-- migrate:up
+CREATE TABLE mysql_t1 (id INT PRIMARY KEY);
+CREATE TABEL broken (id INT PRIMARY KEY);`)
+
+	err := m.MigrateUp(ctx, "default", f)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var migErr *dbro.MigrationError
+	if !errors.As(err, &migErr) {
+		t.Fatalf("expected *dbro.MigrationError, got %T: %v", err, err)
+	}
+	if !migErr.Partial {
+		t.Fatal("mysql failure after committed statements must report Partial=true")
+	}
+	if migErr.StatementIndex != 2 {
+		t.Fatalf("expected statement index 2, got %d", migErr.StatementIndex)
+	}
+}
+
+func TestIntegration_Postgres_ChecksumMismatch(t *testing.T) {
+	m := newPostgresManager(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := writeFileAndGetPath(t, dir, "2026-05-19-22-13-cksum.sql", `-- migrate:up
+CREATE TABLE ck (id INT PRIMARY KEY);`)
+	if err := m.MigrateUp(ctx, "default", path); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	writeFile(t, path, `-- migrate:up
+CREATE TABLE ck (id INT PRIMARY KEY, extra INT);`)
+	err := m.MigrateUp(ctx, "default", path)
+	if err == nil {
+		t.Fatal("expected checksum mismatch error")
+	}
+	// Drift errors must not be wrapped as migration execution failures.
+	var migErr *dbro.MigrationError
+	if errors.As(err, &migErr) {
+		t.Fatalf("checksum drift must not be a MigrationError: %v", err)
+	}
 }

@@ -2,6 +2,8 @@ package dbro
 
 import (
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -36,18 +38,36 @@ type ConnectionManager struct {
 	// Database-level migration locking
 	lockTimeout time.Duration // guarded by mu
 	lockEnabled atomic.Bool   // safe for concurrent read/write without mu
+	// Migration behavior options; all guarded by mu unless atomic
+	defaultTxForTransactionalDDL atomic.Bool
+	strictValidation             atomic.Bool
+	logger                       *slog.Logger // guarded by mu
 }
 
 func (m *ConnectionManager) AddConnectionFunc(driverName string, f connectionFn) {
 	m.connectionFns[driverName] = f
 }
 
+// SetDsn configures the driver and DSN for a logical connection name. If the
+// (driver, dsn) pair changes while a connection is cached, the stale cached
+// connection is closed and removed, so a later GetConnection cannot silently
+// reuse a database opened with the older DSN.
 func (m *ConnectionManager) SetDsn(name, driverName, dsn string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.connConfigs[name] = connDsn{
+	newCfg := connDsn{
 		DriverName: driverName,
 		Dsn:        dsn,
+	}
+	oldCfg, exists := m.connConfigs[name]
+	m.connConfigs[name] = newCfg
+	if exists && oldCfg != newCfg {
+		if conn, ok := m.connections[name]; ok && conn != nil {
+			if sqlDB, err := conn.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+			delete(m.connections, name)
+		}
 	}
 }
 
@@ -98,7 +118,15 @@ func (m *ConnectionManager) GetConnection(name string) (*gorm.DB, error) {
 		// Double-check pattern: another goroutine might have created it while we were waiting for the lock
 		conn, exists = m.connections[name]
 		if !exists {
-			conn, err = connFn(config.Dsn)
+			// Re-read the config under the write lock: a concurrent SetDsn
+			// between the first read and this point must not produce a
+			// connection opened with the old DSN stored under the new config.
+			freshCfg, cfgOK := m.connConfigs[name]
+			if !cfgOK {
+				m.mu.Unlock()
+				return nil, fmt.Errorf("database connection config not found for %s", name)
+			}
+			conn, err = connFn(freshCfg.Dsn)
 			if err != nil {
 				m.mu.Unlock()
 				return nil, err
@@ -304,6 +332,51 @@ func (m *ConnectionManager) SetLockTimeout(d time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lockTimeout = d
+}
+
+// dsnFor returns the currently configured (driver, dsn) pair for a name.
+func (m *ConnectionManager) dsnFor(name string) (connDsn, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cfg, ok := m.connConfigs[name]
+	return cfg, ok
+}
+
+// SetDefaultTransactionForTransactionalDDL controls the behavior of migration
+// files that do not contain a transaction:* directive. When enabled, engines
+// with transactional DDL (SQLite, LibSQL, PostgreSQL) execute such migrations
+// inside a transaction; authors can still opt out per-file with
+// -- transaction:false. MySQL is unaffected because its DDL auto-commits.
+// The default is false for v1 backward compatibility.
+func (m *ConnectionManager) SetDefaultTransactionForTransactionalDDL(enabled bool) {
+	m.defaultTxForTransactionalDDL.Store(enabled)
+}
+
+// SetStrictValidation enables strict migration validation: malformed .sql
+// filenames in migration directories, duplicate versions, and other invalid
+// input become errors instead of being silently ignored.
+func (m *ConnectionManager) SetStrictValidation(enabled bool) {
+	m.strictValidation.Store(enabled)
+}
+
+// SetLogger installs a structured logger for migration events. Passing nil
+// restores the default silent behavior.
+func (m *ConnectionManager) SetLogger(l *slog.Logger) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logger = l
+}
+
+var discardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// log returns the configured logger or a discard logger.
+func (m *ConnectionManager) log() *slog.Logger {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.logger != nil {
+		return m.logger
+	}
+	return discardLogger
 }
 
 // SetLockingEnabled enables or disables database-level migration locking.

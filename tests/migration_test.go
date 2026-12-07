@@ -456,11 +456,11 @@ func TestMigrateUp_LockingBlocksSecondCall_SQLite(t *testing.T) {
 	m.SetLockTimeout(500 * time.Millisecond)
 	ctx := context.Background()
 
-	// Manually hold the lock by inserting a sentinel row into the lock table.
-	// This deterministically simulates a concurrent process holding the lock.
+	// Manually hold the lock by inserting a lease row with a future expiry.
+	// This deterministically simulates a live concurrent process holding the lock.
 	db, _ := m.GetConnection("default")
-	db.Exec("CREATE TABLE IF NOT EXISTS dbro_migration_lock (id INTEGER PRIMARY KEY)")
-	db.Exec("INSERT INTO dbro_migration_lock (id) VALUES (1)")
+	db.Exec("CREATE TABLE IF NOT EXISTS dbro_migration_lock (id INTEGER PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', acquired_at DATETIME, expires_at DATETIME)")
+	db.Exec("INSERT INTO dbro_migration_lock (id, owner, acquired_at, expires_at) VALUES (1, 'other-process', datetime('now'), datetime('now', '+1 hour'))")
 
 	f := writeTempSQL(t, "2026-05-19-22-00-create-users.sql", `-- migrate:up
 CREATE TABLE users (id INT PRIMARY KEY);`)

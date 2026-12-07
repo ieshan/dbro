@@ -2,10 +2,13 @@ package dbro
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/crc32"
+	"hash/fnv"
+	"strings"
 	"time"
 )
 
@@ -126,19 +129,92 @@ func (l *mysqlLock) Unlock(ctx context.Context) error {
 	return errors.Join(err, closeErr)
 }
 
-// sqliteLock implements migrationLock using a table-based sentinel row.
-// No dedicated connection is needed because INSERT OR IGNORE is a single
-// statement that releases the database write lock immediately.
-type sqliteLock struct {
-	db           *sql.DB
-	timeout      time.Duration
-	pollInterval time.Duration
-	locked       bool
+// leaseLock implements migrationLock using a crash-recoverable sentinel row.
+// Unlike the historical plain sentinel row, each acquisition is owned by a
+// unique token and carries an expiry. The holder refreshes the expiry while
+// alive; if the holder is hard-killed, the lease expires and another process
+// can take over instead of being locked out forever.
+//
+// It is used for migrations that cannot execute inside a transaction on
+// SQLite (PRAGMA foreign_keys remakes) and for LibSQL, where file-local
+// single-writer semantics do not apply to remote connections.
+type leaseLock struct {
+	db            *sql.DB
+	owner         string
+	leaseDuration time.Duration
+	timeout       time.Duration
+	pollInterval  time.Duration
+	stopRefresh   chan struct{}
+	refreshDone   chan struct{}
+	held          bool
 }
 
-func (l *sqliteLock) Lock(ctx context.Context) error {
-	if _, err := l.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS dbro_migration_lock (id INTEGER PRIMARY KEY)"); err != nil {
+// defaultLeaseDuration is substantially longer than a normal migration. The
+// holder refreshes it continuously, so it only needs to outlive the refresh
+// interval plus scheduling jitter, not the whole migration.
+const defaultLeaseDuration = 2 * time.Minute
+
+func newOwnerToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failure is vanishingly rare; fall back to time-based entropy
+		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func isContentionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "locked") || strings.Contains(s, "busy")
+}
+
+func isConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "constraint") || strings.Contains(s, "duplicate")
+}
+
+// ensureLeaseTable creates the lock table and upgrades pre-lease tables
+// (which had only an id column) in place.
+func ensureLeaseTable(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS dbro_migration_lock (
+		id INTEGER PRIMARY KEY,
+		owner TEXT NOT NULL DEFAULT '',
+		acquired_at DATETIME,
+		expires_at DATETIME
+	)`); err != nil {
 		return fmt.Errorf("create lock table: %w", err)
+	}
+	// Tables created by older dbro versions lack the lease columns. Add them
+	// best-effort; duplicate-column errors mean the column already exists.
+	for _, col := range []string{
+		"ALTER TABLE dbro_migration_lock ADD COLUMN owner TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE dbro_migration_lock ADD COLUMN acquired_at DATETIME",
+		"ALTER TABLE dbro_migration_lock ADD COLUMN expires_at DATETIME",
+	} {
+		if _, err := db.ExecContext(ctx, col); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
+			// A write-lock conflict with a live migrator is transient; the
+			// acquire loop will retry the whole sequence anyway.
+			if isContentionErr(err) {
+				continue
+			}
+			return fmt.Errorf("upgrade lock table: %w", err)
+		}
+	}
+	return nil
+}
+
+func (l *leaseLock) Lock(ctx context.Context) error {
+	if err := ensureLeaseTable(ctx, l.db); err != nil {
+		return err
 	}
 
 	deadline := time.Now().Add(l.timeout)
@@ -147,22 +223,54 @@ func (l *sqliteLock) Lock(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("sqlite lock: %w", ErrLockTimeout)
+			return fmt.Errorf("lease lock: %w", ErrLockTimeout)
 		}
-		result, err := l.db.ExecContext(ctx, "INSERT OR IGNORE INTO dbro_migration_lock (id) VALUES (1)")
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(l.pollInterval):
-				continue
-			}
-		}
-		rows, _ := result.RowsAffected()
-		if rows == 1 {
-			l.locked = true
+
+		now := time.Now().UTC()
+		expires := now.Add(l.leaseDuration)
+		_, err := l.db.ExecContext(ctx,
+			"INSERT INTO dbro_migration_lock (id, owner, acquired_at, expires_at) VALUES (1, ?, ?, ?)",
+			l.owner, now, expires)
+		if err == nil {
+			l.held = true
+			l.startRefresh()
 			return nil
 		}
+		if err != nil && !isConstraintErr(err) && !isContentionErr(err) {
+			// A missing table or column means the best-effort upgrade in
+			// ensureLeaseTable lost a write-lock race; retry the setup rather
+			// than failing permanently.
+			s := strings.ToLower(err.Error())
+			if strings.Contains(s, "no such table") || strings.Contains(s, "no such column") {
+				if ensureErr := ensureLeaseTable(ctx, l.db); ensureErr == nil {
+					continue
+				}
+			}
+			// Permanent errors (read-only database, corruption) should fail
+			// fast instead of burning the whole timeout.
+			return fmt.Errorf("acquire lease lock: %w", err)
+		}
+
+		// The row exists. Attempt an atomic takeover of an expired lease.
+		// SQLite serializes writes, so two concurrent stealers cannot both
+		// succeed: whoever commits first moves expires_at into the future and
+		// the other's WHERE clause matches nothing. Rows with NULL expires_at
+		// are leftovers from the pre-lease sentinel design (or a crashed
+		// process that never refreshed) and are treated as expired.
+		newExpiry := time.Now().UTC().Add(l.leaseDuration)
+		res, updErr := l.db.ExecContext(ctx,
+			"UPDATE dbro_migration_lock SET owner = ?, acquired_at = ?, expires_at = ? WHERE id = 1 AND (expires_at IS NULL OR expires_at < ?)",
+			l.owner, time.Now().UTC(), newExpiry, time.Now().UTC())
+		if updErr == nil {
+			if n, _ := res.RowsAffected(); n == 1 {
+				l.held = true
+				l.startRefresh()
+				return nil
+			}
+		} else if !isContentionErr(updErr) && !isConstraintErr(updErr) {
+			return fmt.Errorf("lease takeover: %w", updErr)
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -171,14 +279,48 @@ func (l *sqliteLock) Lock(ctx context.Context) error {
 	}
 }
 
-func (l *sqliteLock) Unlock(ctx context.Context) error {
-	if !l.locked {
+// startRefresh keeps the lease alive while the holder is actively migrating.
+func (l *leaseLock) startRefresh() {
+	l.stopRefresh = make(chan struct{})
+	l.refreshDone = make(chan struct{})
+	interval := l.leaseDuration / 3
+	go func() {
+		defer close(l.refreshDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-l.stopRefresh:
+				return
+			case <-ticker.C:
+				newExpiry := time.Now().UTC().Add(l.leaseDuration)
+				// Best-effort: if the update fails (database gone, lock
+				// stolen) there is nothing useful to do from here; the
+				// failure will surface at the next migration statement.
+				_, _ = l.db.ExecContext(context.Background(),
+					"UPDATE dbro_migration_lock SET expires_at = ? WHERE id = 1 AND owner = ?",
+					newExpiry, l.owner)
+			}
+		}
+	}()
+}
+
+func (l *leaseLock) Unlock(ctx context.Context) error {
+	if !l.held {
 		return ErrLockNotHeld
 	}
-	l.locked = false
-	_, err := l.db.ExecContext(context.WithoutCancel(ctx), "DELETE FROM dbro_migration_lock WHERE id = 1")
+	l.held = false
+	if l.stopRefresh != nil {
+		close(l.stopRefresh)
+		<-l.refreshDone
+		l.stopRefresh = nil
+	}
+	// Only the owner token may release the lock; a lease that was stolen
+	// after expiry must not be deleted out from under its new holder.
+	_, err := l.db.ExecContext(context.WithoutCancel(ctx),
+		"DELETE FROM dbro_migration_lock WHERE id = 1 AND owner = ?", l.owner)
 	if err != nil {
-		return fmt.Errorf("release sqlite lock: %w", err)
+		return fmt.Errorf("release lease lock: %w", err)
 	}
 	return nil
 }
@@ -218,10 +360,14 @@ func (m *ConnectionManager) newLock(ctx context.Context, name string) (migration
 
 	switch driver {
 	case DbPostgres:
-		lockID := int64(crc32.ChecksumIEEE([]byte("dbro:" + name)))
+		// fnv64a of the logical name: crc32 produced too many collisions for
+		// a cluster-scoped key space. PostgreSQL advisory locks are per-database,
+		// so the logical connection name is sufficient identity within one.
+		h := fnv.New64a()
+		_, _ = h.Write([]byte("dbro:" + name))
 		return &postgresLock{
 			sqlDB:        sqlDB,
-			lockID:       lockID,
+			lockID:       int64(h.Sum64() & 0x7fffffffffffffff), //nolint:gosec // sign-bit masking keeps the key in positive int64 range
 			pollInterval: 1 * time.Second,
 			timeout:      lockTimeout,
 		}, nil
@@ -232,10 +378,12 @@ func (m *ConnectionManager) newLock(ctx context.Context, name string) (migration
 			timeoutSec: int(lockTimeout.Seconds()),
 		}, nil
 	case DbSqlite, DbLibSQL:
-		return &sqliteLock{
-			db:           sqlDB,
-			timeout:      lockTimeout,
-			pollInterval: 1 * time.Second,
+		return &leaseLock{
+			db:            sqlDB,
+			owner:         newOwnerToken(),
+			leaseDuration: defaultLeaseDuration,
+			timeout:       lockTimeout,
+			pollInterval:  200 * time.Millisecond,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported driver for migration lock: %s", driver)

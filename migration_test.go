@@ -1,6 +1,7 @@
 package dbro
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -311,7 +312,175 @@ func FuzzParseMigration(f *testing.F) {
 	f.Add("-- statement:begin\nSELECT 1;\n-- statement:end\n")
 	f.Add("")
 	f.Add("-- just a comment")
+	f.Add("-")
+	f.Add("--")
+	f.Add(";")
+	f.Add("-- migrate:up\nINSERT INTO t VALUES ('a;b');")
+	f.Add("-- migrate:up\nSELECT `backtick;` FROM t;")
+	f.Add("-- migrate:up\nSELECT \"quoted;ident\" FROM t;")
+	f.Add("-- migrate:up\nSELECT 'it''s' /* c; */ FROM t;")
+	f.Add("-- migrate:up\nSELECT 'unclosed")
+	f.Add("-- migrate:up\n-- statement:begin\nnever closed")
+	f.Add("-- migrate:up transaction:true transaction:false\nSELECT 1;")
 	f.Fuzz(func(t *testing.T, sql string) {
-		_, _ = ParseMigration(sql)
+		parsed, err := ParseMigration(sql)
+		if err != nil {
+			return // rejection is fine; panics are not
+		}
+		if parsed == nil {
+			t.Fatal("nil result without error")
+		}
+		for _, stmt := range parsed.UpStatements {
+			if strings.TrimSpace(stmt) == "" {
+				t.Fatal("empty up statement emitted")
+			}
+		}
+		for _, stmt := range parsed.DownStatements {
+			if strings.TrimSpace(stmt) == "" {
+				t.Fatal("empty down statement emitted")
+			}
+		}
 	})
+}
+
+func TestParseMigration_SingleDashIsNotComment(t *testing.T) {
+	// A line beginning with a single dash is SQL content (e.g. unary minus),
+	// not a comment. Comments require two dashes.
+	sql := `-- migrate:up
+SELECT -1;
+-5;`
+	parsed, err := ParseMigration(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	found := false
+	for _, stmt := range parsed.UpStatements {
+		if strings.Contains(stmt, "-5") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("single-dash line was dropped or misparsed: %v", parsed.UpStatements)
+	}
+}
+
+func TestParseMigration_SemicolonInsideString(t *testing.T) {
+	sql := `-- migrate:up
+INSERT INTO t VALUES ('a;b');
+INSERT INTO t VALUES ('c');`
+	parsed, err := ParseMigration(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(parsed.UpStatements) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %v", len(parsed.UpStatements), parsed.UpStatements)
+	}
+	if !strings.Contains(parsed.UpStatements[0], "'a;b'") {
+		t.Fatalf("semicolon inside string split incorrectly: %v", parsed.UpStatements[0])
+	}
+}
+
+func TestParseMigration_SemicolonInsideQuotedIdentifier(t *testing.T) {
+	sql := "-- migrate:up\nCREATE TABLE `weird;name` (id INT);\nCREATE TABLE t2 (id INT);"
+	parsed, err := ParseMigration(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(parsed.UpStatements) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %v", len(parsed.UpStatements), parsed.UpStatements)
+	}
+}
+
+func TestParseMigration_EscapedQuoteInString(t *testing.T) {
+	sql := `-- migrate:up
+INSERT INTO t VALUES ('it''s;here');
+INSERT INTO t VALUES ('x');`
+	parsed, err := ParseMigration(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(parsed.UpStatements) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %v", len(parsed.UpStatements), parsed.UpStatements)
+	}
+}
+
+func TestParseMigration_UnterminatedStatementBlock(t *testing.T) {
+	sql := `-- migrate:up
+-- statement:begin
+CREATE TRIGGER trg BEGIN
+SELECT 1;`
+	_, err := ParseMigration(sql)
+	if err == nil {
+		t.Fatal("expected parse error for unterminated statement:begin")
+	}
+}
+
+func TestParseMigration_StatementEndWithoutBegin(t *testing.T) {
+	sql := `-- migrate:up
+CREATE TABLE t (id INT);
+-- statement:end`
+	_, err := ParseMigration(sql)
+	if err == nil {
+		t.Fatal("expected parse error for statement:end without begin")
+	}
+}
+
+func TestParseMigration_ContradictoryTransactionDirectives(t *testing.T) {
+	sql := `-- migrate:up transaction:true
+-- transaction:false
+CREATE TABLE t (id INT);`
+	_, err := ParseMigration(sql)
+	if err == nil {
+		t.Fatal("expected parse error for contradictory transaction directives")
+	}
+}
+
+func TestParseMigration_TransactionModeTriState(t *testing.T) {
+	cases := []struct {
+		name     string
+		sql      string
+		expected TransactionMode
+	}{
+		{"unspecified", "-- migrate:up\nSELECT 1;", TransactionUnspecified},
+		{"enabled", "-- migrate:up transaction:true\nSELECT 1;", TransactionEnabled},
+		{"disabled", "-- migrate:up transaction:false\nSELECT 1;", TransactionDisabled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := ParseMigration(tc.sql)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if parsed.TransactionMode != tc.expected {
+				t.Fatalf("expected mode %d, got %d", tc.expected, parsed.TransactionMode)
+			}
+			if tc.expected == TransactionEnabled && !parsed.UseTransaction {
+				t.Fatal("UseTransaction compat field must be true when enabled")
+			}
+			if tc.expected != TransactionEnabled && parsed.UseTransaction {
+				t.Fatal("UseTransaction compat field must be false unless enabled")
+			}
+		})
+	}
+}
+
+func TestParseMigration_StatementBlockPreservesSemicolons(t *testing.T) {
+	sql := `-- migrate:up
+-- statement:begin
+CREATE TRIGGER trg AFTER INSERT ON t BEGIN
+  UPDATE t SET x = 1;
+  UPDATE t SET y = 2;
+END;
+-- statement:end
+CREATE TABLE after (id INT);`
+	parsed, err := ParseMigration(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(parsed.UpStatements) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %v", len(parsed.UpStatements), parsed.UpStatements)
+	}
+	if !strings.Contains(parsed.UpStatements[0], "UPDATE t SET x = 1;") {
+		t.Fatalf("statement block lost inner semicolons: %v", parsed.UpStatements[0])
+	}
 }

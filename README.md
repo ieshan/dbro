@@ -10,6 +10,11 @@ Dbro is a lightweight, dialect-aware database migration toolkit for Go built on 
 - **Directory orchestration** — Apply or revert entire directories of timestamp-ordered migrations
 - **Idempotent helpers** — `Once` variants guard against duplicate execution in-memory
 - **Transaction safety** — Automatic transaction wrapping with MySQL DDL-awareness (DDL auto-commits)
+- **Atomic apply-and-record** — migration statements and the tracking row commit in one transaction, so failures never leave untracked partial state
+- **Crash-safe locking** — `BEGIN IMMEDIATE` write-lock transactions on SQLite, expiring lease locks elsewhere; a killed migrator never causes permanent lockout
+- **Checksum drift detection** — applied migrations are fingerprinted with SHA-256; editing an applied file is reported, not silently ignored
+- **Structured errors** — `MigrationError` reports statement index, transaction mode, and partial-application state for safe recovery decisions
+- **Operational APIs** — `PlannedMigrations` and `MigrationStatus` for inspection without applying
 
 ## Installation
 
@@ -17,7 +22,7 @@ Dbro is a lightweight, dialect-aware database migration toolkit for Go built on 
 go get github.com/ieshan/dbro
 ```
 
-Requires Go 1.22+ and GORM.
+Requires Go 1.27+ (per `go.mod`) and GORM.
 
 ## Quick Start
 
@@ -166,7 +171,7 @@ err := m.MigrateDir(ctx, "main", "migrations", "")
 // Apply only up to a target version
 err := m.MigrateDir(ctx, "main", "migrations", "2026-05-19-22-05")
 
-// Revert to a target version (or "0" to revert all)
+// Revert to a target version (or "zero" to revert all)
 err := m.MigrateDir(ctx, "main", "migrations", "2026-05-19-22-00")
 
 // Idempotent directory migration
@@ -187,13 +192,31 @@ Examples:
 
 ## Transaction Behavior
 
-| Dialect | DDL in transaction | Behavior |
-|---------|-------------------|----------|
-| SQLite | Supported | Full transaction wrapping |
-| PostgreSQL | Supported | Full transaction wrapping |
-| MySQL | Auto-commits DDL | Transaction wrapping is **disabled** automatically to avoid partial commit issues |
+Transactionality is resolved per file from three inputs: the file's
+`transaction:*` directive, the dialect, and the manager-level safe-default
+option. Explicit directives always win.
 
-You can still force `transaction:true` for DML-only migrations on MySQL.
+| Directive | SQLite/LibSQL | PostgreSQL | MySQL |
+|-----------|--------------|-----------|-------|
+| `transaction:true` | transaction | transaction | ignored (DDL auto-commits); a warning is logged |
+| `transaction:false` | no transaction | no transaction | no transaction |
+| unspecified | transaction only when safe-default is enabled | transaction only when safe-default is enabled | no transaction |
+
+```go
+// Opt into transactional execution for files without a directive.
+// Future releases plan to make this the default.
+m.SetDefaultTransactionForTransactionalDDL(true)
+```
+
+When a migration is transactional, its statements **and** the tracking-row
+write commit atomically in one transaction: a failure leaves no schema
+objects and no `dbro_migrations` row, and re-running surfaces the original
+error instead of a misleading duplicate-object error.
+
+On MySQL, transactions are never used for migrations — even for DML-only
+files — because DDL auto-commits inside any transaction, so a transaction
+would falsely imply atomicity. Instead, partial application is reported
+honestly through `MigrationError.Partial`.
 
 ## Concurrent Safety
 
@@ -206,7 +229,13 @@ racing on the same database. Locking is **enabled by default**.
 |---------|---------------|-------|
 | PostgreSQL | `pg_try_advisory_lock` with retry loop | Session (dedicated connection) |
 | MySQL | `GET_LOCK` / `RELEASE_LOCK` | Session (dedicated connection) |
-| SQLite/LibSQL | Table-based lock (`dbro_migration_lock` table) | Database (table row) |
+| SQLite (transactional migrations) | `BEGIN IMMEDIATE` write transaction on a pinned connection — the migration transaction *is* the lock | Database file |
+| SQLite (non-transactional migrations) / LibSQL | Crash-recoverable lease row in `dbro_migration_lock` | Database |
+
+On file-backed SQLite, a killed migrator's write transaction is rolled back by
+SQLite itself — no stranded state. The lease-based fallback uses owner tokens
+with expirations refreshed while the holder is alive, so a hard-killed process
+only blocks others until its lease expires instead of forever.
 
 ### Configuration
 
@@ -225,9 +254,10 @@ m.SetLockingEnabled(false)
 - **PostgreSQL/MySQL**: A dedicated connection is pinned from the pool for the
   duration of the lock. Ensure `MaxOpenConns >= 2` when locking is enabled
   (default). If `MaxOpenConns == 1`, dbro returns an error to prevent a deadlock.
-- **SQLite**: Uses a table-based lock (`dbro_migration_lock` table). The table is
-  created automatically on first use. If a process is killed while holding the lock,
-  the row must be manually deleted (known limitation of table-based locks).
+- **SQLite**: Transactional migrations need no sentinel lock at all — the
+  migration transaction provides mutual exclusion and atomicity. Non-transactional
+  migrations (e.g. `PRAGMA foreign_keys` remakes) use a lease lock that recovers
+  automatically after expiry; manual row deletion is no longer required.
 - **Context cancellation**: Locks are always released, even if the context is
   cancelled. The unlock operation uses `context.WithoutCancel` internally.
 - **Error handling**: Lock timeout errors can be inspected with `errors.Is(err, dbro.ErrLockTimeout)`.
@@ -236,13 +266,58 @@ m.SetLockingEnabled(false)
   provide both in-process protection (via mutex) and cross-process protection
   (via database lock).
 
+## Error Handling and Recovery
+
+Failed migrations return a structured `*dbro.MigrationError`:
+
+```go
+if migErr, ok := errors.AsType[*dbro.MigrationError](err); ok {
+    if migErr.Partial {
+        // Non-transactional execution: the database may contain a subset of
+        // the migration. Inspect and repair before retrying — do not blindly
+        // re-run, or you will hit misleading duplicate-object errors.
+    }
+    log.Printf("statement %d of %s failed", migErr.StatementIndex, migErr.FilePath)
+}
+```
+
+`Partial` is only false when rollback is confirmed. Drift errors (checksum
+mismatches) are returned unwrapped — they are configuration errors, not
+execution failures.
+
+## Validation and Drift Detection
+
+```go
+// Strict mode: malformed .sql filenames and duplicate versions in a
+// migration directory become errors instead of being silently ignored.
+m.SetStrictValidation(true)
+```
+
+Every applied migration stores a SHA-256 checksum of its file bytes. If an
+applied file is edited afterwards, subsequent runs report the drift instead
+of silently skipping or reapplying. Rows applied before checksums existed
+have unknown status and are not flagged.
+
+## Operational APIs
+
+```go
+// List pending migrations without applying them
+pending, err := m.PlannedMigrations(ctx, "main", "migrations")
+
+// Full status: applied, pending, missing files, checksum mismatches
+status, err := m.MigrationStatus(ctx, "main", "migrations")
+
+// Structured logging of migration events
+m.SetLogger(slog.Default())
+```
+
 ## Legacy Compatibility
 
 The original `RunMigration` and `RunMigrationOnce` methods are preserved and continue to split SQL by semicolons:
 
 ```go
-err := m.RunMigration(ctx, "some_file.sql", false)
-err := m.RunMigrationOnce(ctx, "some_file.sql", false)
+err := m.RunMigration("main", "migrations/some_file.sql")
+err := m.RunMigrationOnce("main", "migrations/some_file.sql")
 ```
 
 ## Testing
@@ -250,8 +325,8 @@ err := m.RunMigrationOnce(ctx, "some_file.sql", false)
 ### Unit Tests
 
 ```bash
-cd /Users/u2/go/src/github.com/ieshan/dbro
 go test ./...
+cd tests && go test ./...
 ```
 
 ### Integration Tests (Docker)
@@ -278,27 +353,31 @@ export DBRO_MYSQL_DSN="dbro:dbro@tcp(localhost:3306)/dbro?parseTime=true"
 
 | Target | Description |
 |--------|-------------|
-| `make setup` | Start Docker Compose services |
-| `make test` | Run all tests (unit + integration) |
+| `make setup` | Initialize the Go workspace (`go.work`) |
+| `make test` | Run all tests in Docker (starts postgres/mysql via compose) |
 | `make vet` | Run `go vet` on all modules |
 | `make fmt` | Format all Go code |
 | `make build` | Build all packages |
-| `make down` | Stop Docker Compose services |
+| `make down` | Stop Docker Compose services and remove coverage files |
 
 ## Project Structure
 
 ```
 .
-├── manager.go                     # Connection management
-├── migration.go                   # Parser, ParsedMigration, version helpers
+├── manager.go                     # Connection management and manager options
+├── migration.go                   # Parser, ParsedMigration, TransactionMode, version helpers
 ├── migration_models.go            # MigrationRecord and store helpers
 ├── migration_runner.go            # Core runner methods (Up/Down/Dir)
+├── migration_lock.go              # Advisory/lease/BEGIN IMMEDIATE locking
+├── migration_error.go             # MigrationError type
+├── migration_ops.go               # PlannedMigrations / MigrationStatus
 ├── drop.go / flush.go             # Table cleanup utilities
-├── migration_test.go              # Parser and version unit tests
+├── migration_test.go              # Parser unit tests + parser fuzz test
 ├── tests/
-│   ├── go.mod                     # Separate test module
-│   ├── migration_test.go          # SQLite runner/model tests
-│   └── migration_integration_test.go  # Postgres/MySQL integration tests
+│   ├── go.mod                         # Separate test module
+│   ├── migration_test.go              # SQLite runner/model tests
+│   ├── migration_integration_test.go  # Postgres/MySQL integration tests
+│   └── sqlite_improvements_test.go    # Atomicity, crash-safety, Once/DSN, strict-mode tests
 ├── Makefile
 ├── compose.yml
 └── go.work
